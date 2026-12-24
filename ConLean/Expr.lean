@@ -148,5 +148,57 @@ def bvarRange (n : Nat) : List VExpr :=
 def bvarRangeShift (n offset : Nat) : List VExpr :=
   (List.range n).reverse.map (fun i => .bvar (i + offset))
 
+theorem liftN_zero (cutoff : Nat) : ∀ (e : VExpr), e.liftN 0 cutoff = e
+  | .bvar i => by simp [liftN]
+  | .sort _ => rfl
+  | .const _ _ => rfl
+  | .app f a => by simp [liftN, liftN_zero cutoff f, liftN_zero cutoff a]
+  | .lam ty body => by simp [liftN, liftN_zero cutoff ty, liftN_zero (cutoff + 1) body]
+  | .forallE ty body => by simp [liftN, liftN_zero cutoff ty, liftN_zero (cutoff + 1) body]
+  | .letE ty val body => by
+      simp [liftN, liftN_zero cutoff ty, liftN_zero cutoff val, liftN_zero (cutoff + 1) body]
+  | .proj _ _ e => by simp [liftN, liftN_zero cutoff e]
+  | .lit _ => rfl
+
+theorem substAt_liftN_succ (arg : VExpr) :
+    ∀ (n c k : Nat) (e : VExpr), c ≤ k → k ≤ c + n →
+      (e.liftN (n + 1) c).substAt k arg = e.liftN n c
+  | n, c, k, .bvar i, hck, hkn => by
+      unfold liftN
+      split
+      · rename_i h
+        have h1 : i < k := by omega
+        simp [substAt, h1]
+      · rename_i h
+        have h1 : ¬ (i + (n + 1) < k) := by omega
+        have h2 : (i + (n + 1) == k) = false := by
+          simp only [beq_eq_false_iff_ne]; omega
+        simp [substAt, h1, h2]
+  | _, _, _, .sort _, _, _ => rfl
+  | _, _, _, .const _ _, _, _ => rfl
+  | n, c, k, .app f a, hck, hkn => by
+      simp [liftN, substAt, substAt_liftN_succ arg n c k f hck hkn,
+        substAt_liftN_succ arg n c k a hck hkn]
+  | n, c, k, .lam ty body, hck, hkn => by
+      simp [liftN, substAt, substAt_liftN_succ arg n c k ty hck hkn,
+        substAt_liftN_succ arg n (c + 1) (k + 1) body (by omega) (by omega)]
+  | n, c, k, .forallE ty body, hck, hkn => by
+      simp [liftN, substAt, substAt_liftN_succ arg n c k ty hck hkn,
+        substAt_liftN_succ arg n (c + 1) (k + 1) body (by omega) (by omega)]
+  | n, c, k, .letE ty val body, hck, hkn => by
+      simp [liftN, substAt, substAt_liftN_succ arg n c k ty hck hkn,
+        substAt_liftN_succ arg n c k val hck hkn,
+        substAt_liftN_succ arg n (c + 1) (k + 1) body (by omega) (by omega)]
+  | n, c, k, .proj _ _ e, hck, hkn => by
+      simp [liftN, substAt, substAt_liftN_succ arg n c k e hck hkn]
+  | _, _, _, .lit _, _, _ => rfl
+
+theorem substAt_liftN_one (arg : VExpr) (k : Nat) (e : VExpr) :
+    (e.liftN 1 k).substAt k arg = e := by
+  rw [substAt_liftN_succ arg 0 k k e (Nat.le_refl _) (Nat.le_refl _), liftN_zero]
+
+theorem inst_lift (e arg : VExpr) : e.lift.inst arg = e :=
+  substAt_liftN_one arg 0 e
+
 end VExpr
 end ConLean

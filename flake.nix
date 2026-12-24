@@ -69,6 +69,7 @@
           buildPhase = ''
             export HOME="$TMPDIR"
             lake build
+            lake build ConLean.BigExamples
             lake env lean --stdin <<'EOF' | tee check.log
             import ConLean
             #check @ConLean.ConLean
@@ -87,6 +88,13 @@
             #print axioms ConLean.iff_mp_proj_derivation
             #print axioms ConLean.nat_lit_one_defeq
             #print axioms ConLean.unsoundTwoPoly_rejected
+            #print axioms ConLean.Tests.evenOddBlock_wf
+            #print axioms ConLean.Tests.evenOdd_mutual_iota
+            #print axioms ConLean.Tests.sigmaBlock_wf
+            #print axioms ConLean.Tests.sigma_struct_eta
+            #print axioms ConLean.Tests.accBlock_wf
+            #print axioms ConLean.Tests.eq_K_reduction
+            #print axioms ConLean.Tests.unsoundNegative_rejected
             EOF
             if grep -q "sorryAx" check.log; then
               echo "ERROR: sorryAx detected in ConLean proofs!"

@@ -4,3 +4,8 @@ defaultTargets = ["ConLean"]
 
 [[lean_lib]]
 name = "ConLean"
+
+[[lean_exe]]
+name = "conlean-check"
+root = "Main"
+supportInterpreter = true
