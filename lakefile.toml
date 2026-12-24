@@ -1,0 +1,6 @@
+name = "ConLean"
+version = "0.1.0"
+defaultTargets = ["ConLean"]
+
+[[lean_lib]]
+name = "ConLean"
