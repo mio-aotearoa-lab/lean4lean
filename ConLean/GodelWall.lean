@@ -1387,10 +1387,13 @@ theorem soundness_bound1 {ctx e ty}
       have hb := ihb (eval ρ _ :: ρ) (.ldef hSat hv hAG)
       rw [eval_inst]
       simpa [eval] using hb)
-    -- proj, proj_prop, natLit (vacuous)
+    -- proj, proj_prop, natLit, strLit (vacuous)
     (fun hLk _ _ _ _ _ _ _ _ _ _ => by rw [pureBaseEnv_not_structure] at hLk; cases hLk)
     (fun hLk _ _ _ _ _ _ _ _ _ _ _ => by rw [pureBaseEnv_not_structure] at hLk; cases hLk)
     (fun hNat _ _ _ => by rw [pureBaseEnv_not_hasNat] at hNat; cases hNat)
+    (fun _ ih ρ hSat =>
+      let ⟨hEmpty, _⟩ := ih ρ hSat
+      False.elim (not_mem_empty _ hEmpty))
     -- conv
     (fun _ _ ihe ihEq ρ hSat => by
       obtain ⟨hEq, hA, _⟩ := ihEq ρ hSat
@@ -1545,6 +1548,9 @@ theorem soundness_bound1 {ctx e ty}
     (fun hLk _ _ _ _ _ _ _ _ _ _ _ _ => by rw [pureBaseEnv_not_structure] at hLk; cases hLk)
     (fun hN _ _ _ => by rw [pureBaseEnv_not_hasNat] at hN; cases hN)
     (fun hN _ _ _ => by rw [pureBaseEnv_not_hasNat] at hN; cases hN)
+    (fun _ ih ρ hSat =>
+      let ⟨hEmpty, _⟩ := ih ρ hSat
+      False.elim (not_mem_empty _ hEmpty))
     ctx e ty h
 
 /-- **Unconditional Consistency of the Impredicative Calculus of Constructions Fragment

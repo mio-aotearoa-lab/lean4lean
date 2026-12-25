@@ -2,10 +2,11 @@ import ConLean.Level
 
 namespace ConLean
 
-/-- Primitive literals in Lean 4's kernel (`Nat` literals). -/
+/-- Primitive literals in Lean 4's kernel (`Nat` and `String` literals). -/
 inductive VLiteral where
   | natVal : Nat → VLiteral
-  deriving Repr, DecidableEq, BEq
+  | strVal : String → VLiteral
+  deriving Repr, DecidableEq, BEq, Hashable
 
 /-- Core Lean 4 kernel expressions using de Bruijn indices for bound variables.
     Covers every typing-relevant constructor of Lean 4's `Lean.Expr`:
@@ -27,9 +28,9 @@ inductive VExpr where
   | letE : VExpr → VExpr → VExpr → VExpr
   /-- Primitive structure projection `s.idx` for structure type `structName`. -/
   | proj : String → Nat → VExpr → VExpr
-  /-- Primitive literal (`Nat`). -/
+  /-- Primitive literal (`Nat` or `String`). -/
   | lit : VLiteral → VExpr
-  deriving Repr, DecidableEq, BEq
+  deriving Repr, DecidableEq, BEq, Hashable
 
 namespace VExpr
 
@@ -131,6 +132,16 @@ abbrev arrow (A B : VExpr) : VExpr := .forallE A B.lift
 /-- Multi-argument application `f a₁ ... aₙ`. -/
 def apps (f : VExpr) (args : List VExpr) : VExpr :=
   args.foldl .app f
+
+/-- Exact Lean 4 kernel expansion of a `String` literal:
+    `String.ofList [Char.ofNat c₀, Char.ofNat c₁, ...]`. -/
+def expandStrLit (s : String) : VExpr :=
+  let charTy := VExpr.const "Char" []
+  let nilChar := VExpr.app (.const "List.nil" [.zero]) charTy
+  let charList := s.toList.foldr (fun c acc =>
+    VExpr.apps (.const "List.cons" [.zero])
+      [charTy, .app (.const "Char.ofNat" []) (.lit (.natVal c.toNat)), acc]) nilChar
+  .app (.const "String.ofList" []) charList
 
 /-- Wrap a body in a list of `forallE` binders (outermost first). -/
 def foralls (tys : List VExpr) (body : VExpr) : VExpr :=

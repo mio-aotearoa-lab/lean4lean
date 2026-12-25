@@ -70,7 +70,9 @@
             export HOME="$TMPDIR"
             lake build
             lake build ConLean.BigExamples
-            lake env lean --stdin <<'EOF' | tee check.log
+            lake build conlean-check
+            lake exe conlean-check fast | tee -a check.log
+            lake env lean --stdin <<'EOF' | tee -a check.log
             import ConLean
             #check @ConLean.ConLean
             #print axioms ConLean.ConLean

@@ -1186,6 +1186,15 @@ noncomputable def preludeSemEnv.{u} {k : Nat} (T : FinUnivTower.{u} k) : SemEnv.
 
 /-! ### Total Evaluation Function & Syntactic Substitution Lemmas -/
 
+/-- Semantic value of `VExpr.expandStrLit s` inside `senv`. -/
+noncomputable def evalStrLit.{u} (senv : SemEnv.{u}) (s : String) : ZFSet.{u} :=
+  let charTy := senv "Char" []
+  let nilChar := zApp (senv "List.nil" [0]) charTy
+  let charList := s.toList.foldr (fun c acc =>
+    zApp (zApp (zApp (senv "List.cons" [0]) charTy) (zApp (senv "Char.ofNat" []) (natCode c.toNat))) acc)
+    nilChar
+  zApp (senv "String.ofList" []) charList
+
 /-- Total evaluation of any `VExpr` inside a `k`-level Grothendieck tower `T`. -/
 noncomputable def eval.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
     (val : String → Nat) (ρ : List ZFSet.{u}) : VExpr → ZFSet.{u}
@@ -1198,6 +1207,20 @@ noncomputable def eval.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u}
   | .letE _ v b => eval T senv val (eval T senv val ρ v :: ρ) b
   | .proj _ _ _ => one
   | .lit (.natVal n) => natCode n
+  | .lit (.strVal s) => evalStrLit senv s
+
+theorem eval_expandStrLit.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
+    (val : String → Nat) (ρ : List ZFSet.{u}) (s : String) :
+    eval T senv val ρ (VExpr.expandStrLit s) = evalStrLit senv s := by
+  unfold VExpr.expandStrLit evalStrLit
+  simp only [eval, List.map_nil]
+  congr 1
+  generalize s.toList = cs
+  induction cs with
+  | nil => rfl
+  | cons c cs ih =>
+      simp only [List.foldr_cons]
+      exact congrArg _ ih
 
 private theorem getD_insert_lift.{u} (ρ₁ ρ₂ ins : List ZFSet.{u}) (i : Nat) :
     (ρ₁ ++ ins ++ ρ₂).getD (if i < ρ₁.length then i else i + ins.length) empty =
@@ -1244,6 +1267,7 @@ theorem eval_liftN.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
       exact eval_liftN T senv val (eval T senv val (ρ₁ ++ ρ₂) v :: ρ₁) ins ρ₂ b
   | .proj _ _ _ => rfl
   | .lit (.natVal _) => rfl
+  | .lit (.strVal _) => rfl
 
 theorem eval_lift.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
     (val : String → Nat) (x : ZFSet.{u}) (ρ : List ZFSet.{u}) (e : VExpr) :
@@ -1296,6 +1320,7 @@ theorem eval_substAt.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
       exact eval_substAt T senv val (eval T senv val (ρ₁ ++ eval T senv val ρ₂ arg :: ρ₂) v :: ρ₁) ρ₂ arg b
   | .proj _ _ _ => rfl
   | .lit (.natVal _) => rfl
+  | .lit (.strVal _) => rfl
 
 theorem eval_inst.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
     (val : String → Nat) (ρ : List ZFSet.{u}) (arg b : VExpr) :
@@ -1354,6 +1379,7 @@ theorem eval_instLevels.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u
         (eval T senv (instVal lparams args val) ρ v :: ρ) b
   | .proj _ _ _ => rfl
   | .lit (.natVal _) => rfl
+  | .lit (.strVal _) => rfl
 
 theorem bindLevels_eq_instVal (lparams : List String) (args : List VLevel) (val : String → Nat)
     (hLen : args.length = lparams.length) :
@@ -1391,6 +1417,13 @@ theorem bindLevels_lt {k : Nat} (hk : 1 ≤ k) (lparams : List String) (ls : Lis
 
 /-! ### Closedness of Well-Typed Expressions (Enables `defnDecl` / `opaqueDecl` Extension) -/
 
+/-- Non-recursive closedness predicate for a `String` literal's kernel expansion. -/
+def StrLitClosedIn (env : Env) (s : String) : Prop :=
+  env.containsName "String.ofList" = true ∧
+  env.containsName "List.nil" = true ∧
+  env.containsName "Char" = true ∧
+  (s.toList ≠ [] → env.containsName "List.cons" = true ∧ env.containsName "Char.ofNat" = true)
+
 /-- An expression only references constants declared in `env`, level params in `lparams`,
     and bound variables `< depth`. -/
 def ExprClosedIn (env : Env) (lparams : List String) : Nat → VExpr → Prop
@@ -1404,7 +1437,43 @@ def ExprClosedIn (env : Env) (lparams : List String) : Nat → VExpr → Prop
       ExprClosedIn env lparams depth A ∧ ExprClosedIn env lparams depth v ∧
       ExprClosedIn env lparams (depth + 1) b
   | depth, .proj _ _ s => ExprClosedIn env lparams depth s
-  | _, .lit _ => True
+  | _, .lit (.natVal _) => True
+  | _, .lit (.strVal s) => StrLitClosedIn env s
+
+theorem exprClosedIn_expandStrLit {env : Env} {lparams : List String} {depth : Nat} {s : String}
+    (h : ExprClosedIn env lparams depth (VExpr.expandStrLit s)) : StrLitClosedIn env s := by
+  unfold VExpr.expandStrLit at h
+  simp only [ExprClosedIn] at h
+  refine ⟨h.1.1, ?_, ?_, ?_⟩
+  · suffices ∀ cs : List Char,
+        ExprClosedIn env lparams depth
+          (cs.foldr (fun c acc => VExpr.apps (.const "List.cons" [.zero])
+            [.const "Char" [], .app (.const "Char.ofNat" []) (.lit (.natVal c.toNat)), acc])
+            (.app (.const "List.nil" [.zero]) (.const "Char" []))) →
+        env.containsName "List.nil" = true ∧ env.containsName "Char" = true from
+      (this s.toList h.2).1
+    intro cs
+    induction cs with
+    | nil => intro hc; exact ⟨hc.1.1, hc.2.1⟩
+    | cons _ _ ih => intro hc; exact ih hc.2
+  · suffices ∀ cs : List Char,
+        ExprClosedIn env lparams depth
+          (cs.foldr (fun c acc => VExpr.apps (.const "List.cons" [.zero])
+            [.const "Char" [], .app (.const "Char.ofNat" []) (.lit (.natVal c.toNat)), acc])
+            (.app (.const "List.nil" [.zero]) (.const "Char" []))) →
+        env.containsName "List.nil" = true ∧ env.containsName "Char" = true from
+      (this s.toList h.2).2
+    intro cs
+    induction cs with
+    | nil => intro hc; exact ⟨hc.1.1, hc.2.1⟩
+    | cons _ _ ih => intro hc; exact ih hc.2
+  · intro hne
+    cases hcs : s.toList with
+    | nil => exact False.elim (hne hcs)
+    | cons c cs =>
+        rw [hcs] at h
+        simp only [List.foldr_cons, VExpr.apps, List.foldl, ExprClosedIn] at h
+        exact ⟨h.2.1.1.1.1, h.2.1.2.1.1⟩
 
 theorem ExprClosedIn.mono {env env' : Env} {lparams : List String}
     (hSub : ∀ c, env.containsName c = true → env'.containsName c = true) :
@@ -1426,7 +1495,9 @@ theorem ExprClosedIn.mono {env env' : Env} {lparams : List String}
        ExprClosedIn.mono hSub (depth := depth) (e := v) hv,
        ExprClosedIn.mono hSub (depth := depth + 1) (e := b) hb⟩
   | depth, .proj _ _ s, hs => ExprClosedIn.mono hSub (depth := depth) (e := s) hs
-  | _, .lit _, h => h
+  | _, .lit (.natVal _), h => h
+  | _, .lit (.strVal _), ⟨h1, h2, h3, h4⟩ =>
+      ⟨hSub _ h1, hSub _ h2, hSub _ h3, fun hne => ⟨hSub _ (h4 hne).1, hSub _ (h4 hne).2⟩⟩
 
 theorem vlevel_eval_congr {lparams : List String} {val₁ val₂ : String → Nat}
     (hVal : ∀ x, x ∈ lparams → val₁ x = val₂ x) :
@@ -1471,6 +1542,16 @@ theorem eval_congr_closed.{u} {k : Nat} (T : FinUnivTower.{u} k)
       exact eval_congr_closed T hEnv hVal (depth + 1) (eval T senv₂ val₂ ρ v :: ρ) b hb
   | _, _, .proj _ _ _, _ => rfl
   | _, _, .lit (.natVal _), _ => rfl
+  | _, _, .lit (.strVal s), ⟨h1, h2, h3, h4⟩ => by
+      simp only [eval, evalStrLit]
+      rw [hEnv "String.ofList" h1, hEnv "List.nil" h2, hEnv "Char" h3]
+      congr 1
+      cases hcs : s.toList with
+      | nil => rfl
+      | cons c cs =>
+          have hne : s.toList ≠ [] := by rw [hcs]; exact List.cons_ne_nil c cs
+          have ⟨hCons, hOfNat⟩ := h4 hne
+          rw [hEnv "List.cons" hCons, hEnv "Char.ofNat" hOfNat]
 
 /-- Evaluating a `depth`-closed expression ignores any bindings beyond the first `depth` entries. -/
 theorem eval_closed_append.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
@@ -1499,6 +1580,7 @@ theorem eval_closed_append.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv
       exact eval_closed_append T senv val (eval T senv val ρ₁ v :: ρ₁) ρ₂ b hb
   | _, _, .proj _ _ _, _ => rfl
   | _, _, .lit (.natVal _), _ => rfl
+  | _, _, .lit (.strVal _), _ => rfl
 
 theorem eval_closed_nil.{u} {k : Nat} (T : FinUnivTower.{u} k) (senv : SemEnv.{u})
     (val : String → Nat) {env : Env} {lparams : List String} {e : VExpr}
@@ -1531,6 +1613,7 @@ theorem hasType_exprClosed {bound env lparams ctx e ty}
     (fun _ _ _ _ _ _ _ _ ihs => ihs)
     (fun _ _ _ _ _ _ _ _ ihs _ => ihs)
     (fun _ _ => trivial)
+    (fun _ ih => exprClosedIn_expandStrLit ih)
     (fun _ _ ihe _ => ihe)
     (fun _ _ => trivial) (fun _ _ => trivial) (fun _ _ _ _ => trivial)
     (fun _ _ _ _ => trivial) (fun _ _ _ => trivial) (fun _ _ _ _ _ _ => trivial)
@@ -1540,7 +1623,7 @@ theorem hasType_exprClosed {bound env lparams ctx e ty}
     (fun _ _ => trivial) (fun _ _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ _ => trivial)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial)
     (fun _ _ _ _ _ _ _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ _ _ _ _ _ => trivial)
-    (fun _ _ => trivial) (fun _ _ => trivial)
+    (fun _ _ => trivial) (fun _ _ => trivial) (fun _ _ => trivial)
     ctx e ty h
 
 /-! ### Semantic Soundness of All 22 Prelude Constants -/
@@ -1802,7 +1885,12 @@ def exprClosedInb (env : Env) (lparams : List String) : Nat → VExpr → Bool
       exprClosedInb env lparams depth A && exprClosedInb env lparams depth v &&
       exprClosedInb env lparams (depth + 1) b
   | depth, .proj _ _ s => exprClosedInb env lparams depth s
-  | _, .lit _ => true
+  | _, .lit (.natVal _) => true
+  | _, .lit (.strVal s) =>
+      env.containsName "String.ofList" &&
+      env.containsName "List.nil" &&
+      env.containsName "Char" &&
+      (s.toList.isEmpty || (env.containsName "List.cons" && env.containsName "Char.ofNat"))
 
 theorem exprClosedIn_of_bool {env : Env} {lparams : List String} :
     ∀ {depth : Nat} {e : VExpr}, exprClosedInb env lparams depth e = true → ExprClosedIn env lparams depth e
@@ -1829,7 +1917,15 @@ theorem exprClosedIn_of_bool {env : Env} {lparams : List String} :
              exprClosedIn_of_bool (depth := depth) (e := v) h.1.2,
              exprClosedIn_of_bool (depth := depth + 1) (e := b) h.2⟩
   | depth, .proj _ _ s, h => exprClosedIn_of_bool (depth := depth) (e := s) h
-  | _, .lit _, _ => trivial
+  | _, .lit (.natVal _), _ => trivial
+  | _, .lit (.strVal s), h => by
+      simp only [exprClosedInb, Bool.and_eq_true, Bool.or_eq_true] at h
+      refine ⟨h.1.1.1, h.1.1.2, h.1.2, fun hne => ?_⟩
+      rcases h.2 with hEmpty | hBoth
+      · cases hcs : s.toList with
+        | nil => exact False.elim (hne hcs)
+        | cons _ _ => rw [hcs] at hEmpty; cases hEmpty
+      · exact hBoth
 
 /-! #### Exact Classification of `Prelude.leanPreludeEnv.lookupConst` -/
 
@@ -2794,6 +2890,12 @@ theorem soundness_tower.{u} {k : Nat} (T : FinUnivTower.{u} k) (hk : 1 ≤ k)
       rw [hEnv.prelude_agree "Nat" (by decide)]
       simp only [preludeSemEnv]
       exact ⟨mem_natSet.mpr ⟨_, rfl⟩, .natSet⟩)
+    -- 10b. strLit
+    (fun {ctx s} _ ih val ρ hVal hSat => by
+      have hS := ih val ρ hVal hSat
+      have hMem := hS.mem
+      rw [eval_expandStrLit] at hMem
+      exact ⟨hMem, hS.good⟩)
     -- 11. conv
     (fun _ _ ihe ihEq val ρ hVal hSat => by
       obtain ⟨hEq, _, _⟩ := ihEq val ρ hVal hSat
@@ -3324,6 +3426,12 @@ theorem soundness_tower.{u} {k : Nat} (T : FinUnivTower.{u} k) (hk : 1 ≤ k)
       simp only [preludeSemEnv]
       rw [zNatSuccFn_app (mem_natSet.mpr ⟨n, rfl⟩)]
       exact ⟨rfl, mem_natSet.mpr ⟨n + 1, rfl⟩, .natSet⟩)
+    -- 35. IsDefEq.str_lit_red
+    (fun {ctx s} _ ih val ρ hVal hSat => by
+      have hS := ih val ρ hVal hSat
+      have hMem := hS.mem
+      rw [eval_expandStrLit] at hMem
+      exact ⟨(eval_expandStrLit T senv val ρ s).symm, hMem, hS.good⟩)
     ctx e ty h
 
 /-! ### Extending `EnvSound` Across Arbitrary `defnDecl` / `opaqueDecl` Steps -/

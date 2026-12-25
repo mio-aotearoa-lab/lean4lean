@@ -230,6 +230,214 @@ theorem diaconescu_em (p : Prop) : MyOr p (MyNot p) := by
           have hEq : MyBool.tt = MyBool.ff := hut.symm.trans ((huv hp).trans hvf)
           exact myBool_ff_ne_tt hEq.symm
 
+/-! ## 9. Cantor's Theorem & Knaster-Tarski Fixed-Point Theorem (Impredicative `Prop`) -/
+
+/-- Cantor's theorem: no function `α → (α → Prop)` is surjective. -/
+theorem cantor_no_surjection {α : Type u} (f : α → (α → Prop)) :
+    ¬ ∀ S : α → Prop, ∃ a : α, f a = S := by
+  intro hSurj
+  let diag : α → Prop := fun x => ¬ f x x
+  obtain ⟨a, ha⟩ := hSurj diag
+  have hiff : f a a ↔ ¬ f a a := by
+    have h1 : f a a = (¬ f a a) := congrFun ha a
+    exact ⟨fun h => Eq.mp h1 h, fun h => Eq.mpr h1 h⟩
+  have hnot : ¬ f a a := fun h => hiff.mp h h
+  exact hnot (hiff.mpr hnot)
+
+/-- Monotonicity on the complete lattice `α → Prop` of subsets of `α`. -/
+def SubsetMono {α : Type u} (F : (α → Prop) → (α → Prop)) : Prop :=
+  ∀ A B : α → Prop, (∀ x, A x → B x) → ∀ x, F A x → F B x
+
+/-- Knaster-Tarski least fixed-point theorem on `(α → Prop, ⊆)` using impredicative `Prop`,
+    `funext`, and `propext`! -/
+theorem knaster_tarski {α : Type u} (F : (α → Prop) → (α → Prop)) (hMono : SubsetMono F) :
+    ∃ X : α → Prop, F X = X := by
+  let L : α → Prop := fun x => ∀ A : α → Prop, (∀ y, F A y → A y) → A x
+  have hFL_sub_L : ∀ x, F L x → L x := by
+    intro x hFL A hClosed
+    have hL_sub_A : ∀ y, L y → A y := fun y hLy => hLy A hClosed
+    exact hClosed x (hMono L A hL_sub_A x hFL)
+  have hL_sub_FL : ∀ x, L x → F L x := by
+    intro x hLx
+    exact hLx (F L) (fun y hFFL => hMono (F L) L hFL_sub_L y hFFL)
+  refine ⟨L, funext fun x => propext ⟨hFL_sub_L x, hL_sub_FL x⟩⟩
+
+/-! ## 10. Verified Insertion Sort (`MyList Nat`) with Length & Sortedness Proofs -/
+
+def myLeBool : Nat → Nat → MyBool
+  | 0, _ => .tt
+  | Nat.succ _, 0 => .ff
+  | Nat.succ a, Nat.succ b => myLeBool a b
+
+def myInsert (x : Nat) : MyList Nat → MyList Nat
+  | .nil => .cons x .nil
+  | .cons y ys =>
+      match myLeBool x y with
+      | .tt => .cons x (.cons y ys)
+      | .ff => .cons y (myInsert x ys)
+
+def myInsertionSort : MyList Nat → MyList Nat
+  | .nil => .nil
+  | .cons x xs => myInsert x (myInsertionSort xs)
+
+def MyList.len {α : Type u} : MyList α → Nat
+  | .nil => 0
+  | .cons _ xs => Nat.succ xs.len
+
+theorem myInsert_len (x : Nat) (xs : MyList Nat) :
+    (myInsert x xs).len = Nat.succ xs.len := by
+  induction xs with
+  | nil => rfl
+  | cons y ys ih =>
+      unfold myInsert
+      cases myLeBool x y with
+      | tt => rfl
+      | ff => exact congrArg Nat.succ ih
+
+theorem myInsertionSort_len (xs : MyList Nat) :
+    (myInsertionSort xs).len = xs.len := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+      show (myInsert x (myInsertionSort xs)).len = Nat.succ xs.len
+      rw [myInsert_len, ih]
+
+inductive MySorted : MyList Nat → Prop
+  | nil : MySorted .nil
+  | single (x : Nat) : MySorted (.cons x .nil)
+  | cons {x y : Nat} {ys : MyList Nat} :
+      myLeBool x y = .tt → MySorted (.cons y ys) → MySorted (.cons x (.cons y ys))
+
+theorem myLeBool_false_imp_rev (x y : Nat) : myLeBool x y = .ff → myLeBool y x = .tt := by
+  induction x generalizing y with
+  | zero => intro h; cases h
+  | succ a ih =>
+      cases y with
+      | zero => intro _; rfl
+      | succ b => exact ih b
+
+theorem myInsert_sorted (x : Nat) (xs : MyList Nat) (h : MySorted xs) :
+    MySorted (myInsert x xs) := by
+  induction h with
+  | nil => exact MySorted.single x
+  | single y =>
+      unfold myInsert
+      cases hxy : myLeBool x y with
+      | tt => exact MySorted.cons hxy (MySorted.single y)
+      | ff => exact MySorted.cons (myLeBool_false_imp_rev x y hxy) (MySorted.single x)
+  | @cons a b bs hab hbs ih =>
+      unfold myInsert
+      cases hxa : myLeBool x a with
+      | tt => exact MySorted.cons hxa (MySorted.cons hab hbs)
+      | ff =>
+          have hax : myLeBool a x = .tt := myLeBool_false_imp_rev x a hxa
+          cases hxb : myLeBool x b with
+          | tt =>
+              have hIns : myInsert x (.cons b bs) = .cons x (.cons b bs) := by
+                unfold myInsert; rw [hxb]
+              rw [hIns]
+              exact MySorted.cons hax (MySorted.cons hxb hbs)
+          | ff =>
+              have hIns : myInsert x (.cons b bs) = .cons b (myInsert x bs) := by
+                show (match myLeBool x b with
+                  | .tt => MyList.cons x (MyList.cons b bs)
+                  | .ff => MyList.cons b (myInsert x bs)) = MyList.cons b (myInsert x bs)
+                rw [hxb]
+              rw [hIns] at ih ⊢
+              exact MySorted.cons hab ih
+
+theorem myInsertionSort_sorted (xs : MyList Nat) : MySorted (myInsertionSort xs) := by
+  induction xs with
+  | nil => exact MySorted.nil
+  | cons x xs ih => exact myInsert_sorted x (myInsertionSort xs) ih
+
+theorem myInsertionSort_example :
+    myInsertionSort (.cons 3 (.cons 1 (.cons 4 (.cons 1 (.cons 2 .nil))))) =
+      .cons 1 (.cons 1 (.cons 2 (.cons 3 (.cons 4 .nil)))) := rfl
+
+/-! ## 11. Verified Binary Search Tree (`MyBST`) with `insert` / `contains` -/
+
+inductive MyBST : Type
+  | leaf : MyBST
+  | node : MyBST → Nat → MyBST → MyBST
+
+def myNatEq : Nat → Nat → MyBool
+  | 0, 0 => .tt
+  | Nat.succ a, Nat.succ b => myNatEq a b
+  | _, _ => .ff
+
+def MyBST.insert (x : Nat) : MyBST → MyBST
+  | .leaf => .node .leaf x .leaf
+  | .node l v r =>
+      match myNatEq x v with
+      | .tt => .node l v r
+      | .ff =>
+          match myLeBool x v with
+          | .tt => .node (l.insert x) v r
+          | .ff => .node l v (r.insert x)
+
+def MyBST.contains (x : Nat) : MyBST → MyBool
+  | .leaf => .ff
+  | .node l v r =>
+      match myNatEq x v with
+      | .tt => .tt
+      | .ff =>
+          match myLeBool x v with
+          | .tt => l.contains x
+          | .ff => r.contains x
+
+theorem myNatEq_refl (n : Nat) : myNatEq n n = .tt := by
+  induction n with
+  | zero => rfl
+  | succ k ih => exact ih
+
+theorem MyBST.contains_insert_self (x : Nat) (t : MyBST) :
+    (t.insert x).contains x = .tt := by
+  induction t with
+  | leaf =>
+      show (match myNatEq x x with | .tt => MyBool.tt | .ff => _) = .tt
+      rw [myNatEq_refl]
+  | node l v r ihl ihr =>
+      unfold MyBST.insert
+      cases hEq : myNatEq x v with
+      | tt =>
+          unfold MyBST.contains
+          rw [hEq]
+      | ff =>
+          cases hLe : myLeBool x v with
+          | tt =>
+              unfold MyBST.contains
+              rw [hEq, hLe]
+              exact ihl
+          | ff =>
+              unfold MyBST.contains
+              rw [hEq, hLe]
+              exact ihr
+
+/-! ## 12. Polymorphic Nested Inductive (`MyRoseTree α`, compiled to mutual inductive!) -/
+
+inductive MyRoseTree (α : Type u) : Type u
+  | node : α → List (MyRoseTree α) → MyRoseTree α
+
+def sampleRoseTree : MyRoseTree Nat :=
+  .node 1 [.node 2 [], .node 3 [.node 4 []]]
+
+/-! ## 13. Kernel `String` Literal, `Int`, `BitVec`, and `Array` Theorems (checked in `conlean-check`) -/
+
+theorem string_lit_kernel_defeq :
+    "hello" = String.ofList [Char.ofNat 104, Char.ofNat 101, Char.ofNat 108, Char.ofNat 108, Char.ofNat 111] :=
+  rfl
+
+theorem int_add_neg_zero (x : Int) : x + (-x) = 0 :=
+  Int.add_right_neg x
+
+theorem bitvec_xor_self_zero (n : Nat) (x : BitVec n) : x ^^^ x = 0#n :=
+  BitVec.xor_self
+
+theorem array_push_length {α : Type u} (xs : Array α) (x : α) :
+    (xs.push x).size = xs.size + 1 :=
+  Array.size_push x
+
 end BigExamples
 
 /-! ## Run the Real Lean 4 → `ConLean` Checker at Elaboration Time! -/
@@ -256,7 +464,14 @@ open Lean Elab Command ConLean.Bridge
     , ``BigExamples.myAccRec
     , ``BigExamples.MySym2.mk_symm
     , ``BigExamples.MySym2.sum_mk
-    , ``BigExamples.diaconescu_em ]
+    , ``BigExamples.diaconescu_em
+    , ``BigExamples.cantor_no_surjection
+    , ``BigExamples.knaster_tarski
+    , ``BigExamples.myInsertionSort_len
+    , ``BigExamples.myInsertionSort_sorted
+    , ``BigExamples.myInsertionSort_example
+    , ``BigExamples.MyBST.contains_insert_self
+    , ``BigExamples.sampleRoseTree ]
   let rep := checkRealLeanDecls env targets
   IO.println s!"=== ConLean Real-Lean Verification Report ==="
   IO.println s!"Checked declarations (including all transitive deps): {rep.checkedCount}"

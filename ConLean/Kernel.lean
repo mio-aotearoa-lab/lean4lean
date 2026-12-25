@@ -7,7 +7,7 @@ namespace ConLean
 inductive LocalDecl where
   | cdecl (ty : VExpr) : LocalDecl
   | ldef (ty : VExpr) (val : VExpr) : LocalDecl
-  deriving Repr, DecidableEq, BEq
+  deriving Repr, DecidableEq, BEq, Hashable
 
 namespace LocalDecl
 
@@ -179,6 +179,12 @@ inductive HasType
       env.hasNat = true →
       VLevel.Valid bound lparams .one →
       HasType bound env lparams ctx (.lit (.natVal n)) (.const "Nat" [])
+
+  /-- Primitive `String` literal typing (requires its kernel expansion
+      `String.ofList [Char.ofNat c₀, ...]` to have type `String`). -/
+  | strLit {ctx s} :
+      HasType bound env lparams ctx (VExpr.expandStrLit s) (.const "String" []) →
+      HasType bound env lparams ctx (.lit (.strVal s)) (.const "String" [])
 
   /-- Type conversion via **typed** definitional equality at a sort `Sort u`. -/
   | conv {ctx e A B u} :
@@ -382,6 +388,11 @@ inductive IsDefEq
         (.lit (.natVal (n + 1)))
         (.app (.const "Nat.succ" []) (.lit (.natVal n)))
         (.const "Nat" [])
+
+  /-- `String` literal reduction: `s ≡ String.ofList [Char.ofNat c₀, ...] : String`. -/
+  | str_lit_red {ctx s} :
+      HasType bound env lparams ctx (VExpr.expandStrLit s) (.const "String" []) →
+      IsDefEq bound env lparams ctx (.lit (.strVal s)) (VExpr.expandStrLit s) (.const "String" [])
 
 end
 

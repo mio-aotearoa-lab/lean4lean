@@ -63,6 +63,7 @@ theorem HasType.toUnbounded {k env lparams ctx e ty}
     (fun h1 h2 h3 h4 _ h6 h7 _ ih5 ih8 =>
       .proj_prop h1 h2 (fun u hu => (h3 u hu).toUnbounded) h4 ih5 h6 h7 ih8)
     (fun h1 h2 => .natLit h1 h2.toUnbounded)
+    (fun _ ih => .strLit ih)
     (fun _ _ ihe ihEq => .conv ihe ihEq)
     (fun _ ih => .refl ih)
     (fun _ ih => .symm ih)
@@ -93,6 +94,7 @@ theorem HasType.toUnbounded {k env lparams ctx e ty}
       .struct_eta h1 h2 (fun u hu => (h3 u hu).toUnbounded) h4 h5 h6 h7 ih8 ih9)
     (fun h1 h2 => .nat_lit_zero h1 h2.toUnbounded)
     (fun h1 h2 => .nat_lit_succ h1 h2.toUnbounded)
+    (fun _ ih => .str_lit_red ih)
     ctx e ty h
 
 theorem TelescopeWF.toUnbounded {k env lparams ctx tys ctx'}

@@ -6,8 +6,13 @@ namespace ConLean.Checker
 /-! # Executable Type Checker Matching `ConLean`'s Kernel Specification
 
 This module implements an executable kernel checker directly over `ConLean.VLevel`,
-`ConLean.VExpr`, and `ConLean.Decl` (without calling Lean's C++ kernel), so we can test
-real, large elaborated Lean 4 developments directly against our `ConLean` specification.
+`ConLean.VExpr`, and `ConLean.Decl` (without calling Lean's C++ kernel), featuring:
+- Exact universe level decision procedure (`checkLevelLe` / `checkLevelEq`)
+- Lazy height-ordered δ-reduction (`whnfNoDelta` + `isDefEqDelta`)
+- Per-declaration memoization (`CheckCache`) for `inferType`, `whnf`, and `isDefEq`
+- Conservative Lean 4 kernel `Nat` literal arithmetic reductions (`reduceNat`)
+- Full `String` literal typing and kernel expansion (`VExpr.expandStrLit`)
+- Mutual ι-reduction, K-like `Prop` reduction, `Quot.lift`, projections, structure η, and proof irrelevance
 -/
 
 /-! ## 1. Exact Universe Level Decision Procedure -/
@@ -103,7 +108,7 @@ def checkLevelWF (lparams : List String) : VLevel → Bool
   | .imax l₁ l₂ => checkLevelWF lparams l₁ && checkLevelWF lparams l₂
   | .param x => lparams.contains x
 
-/-! ## 2. Fast Indexed Environment State -/
+/-! ## 2. Fast Indexed Environment State with Definition Heights -/
 
 structure RecInfo where
   block : MutualInductiveSpec
@@ -118,6 +123,7 @@ structure CtorInfo where
 
 structure CheckerEnv where
   consts : Std.HashMap String ConstInfo := {}
+  defnHeights : Std.HashMap String Nat := {}
   inductives : Std.HashMap String (MutualInductiveSpec × Nat × InductiveTypeSpec) := {}
   structures : Std.HashMap String (MutualInductiveSpec × InductiveTypeSpec × CtorSpec) := {}
   recursors : Std.HashMap String RecInfo := {}
@@ -127,12 +133,26 @@ structure CheckerEnv where
 
 namespace CheckerEnv
 
+/-- Maximum definition height of any constant occurring in `e` (for lazy delta ordering). -/
+def maxDefnHeight (heights : Std.HashMap String Nat) : VExpr → Nat
+  | .bvar _ | .sort _ | .lit _ => 0
+  | .const name _ => heights.getD name 0
+  | .app f a => Nat.max (maxDefnHeight heights f) (maxDefnHeight heights a)
+  | .lam d b => Nat.max (maxDefnHeight heights d) (maxDefnHeight heights b)
+  | .forallE d b => Nat.max (maxDefnHeight heights d) (maxDefnHeight heights b)
+  | .letE d v b =>
+      Nat.max (maxDefnHeight heights d) (Nat.max (maxDefnHeight heights v) (maxDefnHeight heights b))
+  | .proj _ _ s => maxDefnHeight heights s
+
 def addDecl (env : CheckerEnv) (d : Decl) : CheckerEnv :=
   match d with
   | .axiomDecl n lps ty =>
       { env with consts := env.consts.insert n ⟨lps, ty, none⟩ }
   | .defnDecl n lps ty val =>
-      { env with consts := env.consts.insert n ⟨lps, ty, some val⟩ }
+      let h := maxDefnHeight env.defnHeights val + 1
+      { env with
+        consts := env.consts.insert n ⟨lps, ty, some val⟩
+        defnHeights := env.defnHeights.insert n h }
   | .opaqueDecl n lps ty _ =>
       { env with consts := env.consts.insert n ⟨lps, ty, none⟩ }
   | .quotDecl =>
@@ -177,9 +197,27 @@ def fromEnv (decls : Env) : CheckerEnv :=
 def containsName (env : CheckerEnv) (name : String) : Bool :=
   env.consts.contains name
 
+def hasString (env : CheckerEnv) : Bool :=
+  env.consts.contains "String" &&
+  env.consts.contains "String.ofList" &&
+  env.consts.contains "Char" &&
+  env.consts.contains "Char.ofNat" &&
+  env.consts.contains "List.nil" &&
+  env.consts.contains "List.cons"
+
+def isTransparent (env : CheckerEnv) (name : String) : Bool :=
+  match env.consts.get? name with
+  | some info => info.value?.isSome
+  | none => false
+
+def unfoldConst? (env : CheckerEnv) (name : String) (us : List VLevel) : Option VExpr :=
+  match env.consts.get? name with
+  | some info => info.value?.map fun val => val.instLevels info.lparams us
+  | none => none
+
 end CheckerEnv
 
-/-! ## 3. Decomposing Applications & Mutual Checker (`whnf`, `inferType`, `isDefEq`) -/
+/-! ## 3. Decomposing Applications, Per-Decl Cache, and Mutual Checker -/
 
 def getAppFnArgs (e : VExpr) : VExpr × List VExpr :=
   let rec go : VExpr → List VExpr → VExpr × List VExpr
@@ -189,61 +227,162 @@ def getAppFnArgs (e : VExpr) : VExpr × List VExpr :=
 
 local instance : Inhabited VExpr := ⟨.sort .zero⟩
 
+structure CheckCtx where
+  id : Nat := 0
+  decls : Context := []
+
+structure CheckCache where
+  nextCtxId : Nat := 1
+  inferCache : Std.HashMap (Nat × VExpr) VExpr := {}
+  inferQuickCache : Std.HashMap (Nat × VExpr) VExpr := {}
+  whnfCache : Std.HashMap (Nat × VExpr) VExpr := {}
+  defEqCache : Std.HashMap (Nat × VExpr × VExpr) Bool := {}
+  strLitWhnfCache : Std.HashMap String VExpr := {}
+  strLitTypeChecked : Bool := false
+
 abbrev CheckM := Except String
+abbrev CCheckM := StateT CheckCache (Except String)
+
+def runCCheck (m : CCheckM α) : CheckM α :=
+  (m.run {}).map Prod.fst
+
+def pushCtx (c : CheckCtx) (d : LocalDecl) : CCheckM CheckCtx := do
+  let id' := (← get).nextCtxId
+  modify fun st => { st with nextCtxId := id' + 1 }
+  return { id := id', decls := d :: c.decls }
+
+/-- Fast syntactic filter: terms that can never be proofs (elements of a `Prop`). -/
+def cannotBeProof : VExpr → Bool
+  | .sort _ | .forallE _ _ | .lit _ => true
+  | _ => false
 
 /-- Default fuel for `whnf` / `isDefEq` / `inferType`. -/
-def defaultFuel : Nat := 20000
+def defaultFuel : Nat := 100000
 
 /-- Expand a `Nat` literal one step when needed for recursor / `isDefEq`. -/
 def expandNatLit : Nat → VExpr
   | 0 => .const "Nat.zero" []
   | n + 1 => .app (.const "Nat.succ" []) (.lit (.natVal n))
 
+/-- Check if a name is one of Lean 4's kernel-accelerated `Nat` arithmetic functions.
+    Note: `Nat.succ` is a constructor and is intentionally NOT reduced here. -/
+def isKernelNatOp (name : String) : Bool :=
+  match name with
+  | "Nat.add" | "Nat.sub" | "Nat.mul" | "Nat.pow" | "Nat.gcd"
+  | "Nat.div" | "Nat.mod" | "Nat.beq" | "Nat.ble"
+  | "Nat.land" | "Nat.lor" | "Nat.xor" | "Nat.shiftLeft" | "Nat.shiftRight" => true
+  | _ => false
+
+/-- Try to extract a concrete `Nat` literal from an expression already in WHNF. -/
+def extractNatLit? : VExpr → Option Nat
+  | .lit (.natVal n) => some n
+  | .const "Nat.zero" [] => some 0
+  | .app (.const "Nat.succ" []) e => (extractNatLit? e).map (· + 1)
+  | _ => none
+
 mutual
 
-/-- Weak head normal form reduction implementing `ConLean`'s reduction rules:
-    β, ζ, local δ, global δ, Quotient lift, mutual ι (and K-like `Eq.rec`),
-    structure projection reduction, and `Nat` literal unfolding. -/
-partial def whnfCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (fuel : Nat) (e : VExpr) : CheckM VExpr := do
+/-- Reduce an expression to a concrete `Nat` literal if possible (for kernel `Nat` ops). -/
+partial def toNatLit? (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e : VExpr) : CCheckM (Option Nat) := do
+  match extractNatLit? e with
+  | some n => return some n
+  | none =>
+      let w ← whnfFull env lparams ctx fuel e
+      match w with
+      | .lit (.natVal n) => return some n
+      | .const "Nat.zero" [] => return some 0
+      | .app (.const "Nat.succ" []) a =>
+          match ← toNatLit? env lparams ctx fuel a with
+          | some n => return some (n + 1)
+          | none => return none
+      | _ => return none
+
+/-- Conservative Lean 4 kernel `Nat` literal arithmetic shortcut (exact match with
+    `src/kernel/type_checker.cpp`'s `reduce_nat`). Only fires when arguments reduce
+    to concrete `Nat` literals! -/
+partial def tryReduceNat (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (name : String) (args : List VExpr) : CCheckM (Option VExpr) := do
+  if !env.hasNat || !isKernelNatOp name || args.length != 2 then return none
+  let some a ← toNatLit? env lparams ctx fuel args[0]! | return none
+  let some b ← toNatLit? env lparams ctx fuel args[1]! | return none
+  match name with
+  | "Nat.add" => return some (.lit (.natVal (a + b)))
+  | "Nat.sub" => return some (.lit (.natVal (a - b)))
+  | "Nat.mul" => return some (.lit (.natVal (a * b)))
+  | "Nat.pow" =>
+      -- Guard against absurdly huge exponents (e.g. symbolic/unreasonable powers)
+      if b <= 1024 then return some (.lit (.natVal (a ^ b)))
+      else return none
+  | "Nat.gcd" => return some (.lit (.natVal (Nat.gcd a b)))
+  | "Nat.div" => return some (.lit (.natVal (a / b)))
+  | "Nat.mod" => return some (.lit (.natVal (a % b)))
+  | "Nat.beq" =>
+      if env.consts.contains "Bool.true" && env.consts.contains "Bool.false" then
+        return some (.const (if a == b then "Bool.true" else "Bool.false") [])
+      else return none
+  | "Nat.ble" =>
+      if env.consts.contains "Bool.true" && env.consts.contains "Bool.false" then
+        return some (.const (if a <= b then "Bool.true" else "Bool.false") [])
+      else return none
+  | "Nat.land" => return some (.lit (.natVal (a &&& b)))
+  | "Nat.lor" => return some (.lit (.natVal (a ||| b)))
+  | "Nat.xor" => return some (.lit (.natVal (a ^^^ b)))
+  | "Nat.shiftLeft" =>
+      if b <= 1024 then return some (.lit (.natVal (a <<< b)))
+      else return none
+  | "Nat.shiftRight" => return some (.lit (.natVal (a >>> b)))
+  | _ => return none
+
+/-- Expand a `String` literal to WHNF once per distinct string (closed term, context-independent). -/
+partial def whnfStrLit (env : CheckerEnv) (lparams : List String) (fuel : Nat) (str : String) :
+    CCheckM VExpr := do
+  if let some cached := (← get).strLitWhnfCache.get? str then
+    return cached
+  let res ← whnfFull env lparams {} fuel (VExpr.expandStrLit str)
+  modify fun st => { st with strLitWhnfCache := st.strLitWhnfCache.insert str res }
+  return res
+
+/-- Weak head normal form **without global δ-reduction** (β, ζ, local δ, `proj`, `Quot.lift`,
+    mutual ι, structure-η recursor reduction, and K-like reduction). -/
+partial def whnfNoDelta (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e : VExpr) : CCheckM VExpr := do
   if fuel == 0 then throw "whnf fuel exhausted"
   let fuel' := fuel - 1
   match e with
   | .bvar i =>
-      match ctx.lookupVal i with
-      | some val => whnfCore env lparams ctx fuel' val
+      match ctx.decls.lookupVal i with
+      | some val => whnfNoDelta env lparams ctx fuel' val
       | none => return e
   | .letE _ val body =>
-      whnfCore env lparams ctx fuel' (body.inst val)
-  | .const name us =>
-      match env.consts.get? name with
-      | some info =>
-          match info.value? with
-          | some val => whnfCore env lparams ctx fuel' (val.instLevels info.lparams us)
-          | none => return e
-      | none => return e
+      whnfNoDelta env lparams ctx fuel' (body.inst val)
   | .proj structName idx s =>
-      let s' ← whnfCore env lparams ctx fuel' s
-      let (fn, args) := getAppFnArgs s'
+      let s' ← whnfFull env lparams ctx fuel' s
+      let s''' ←
+        match s' with
+        | .lit (.strVal str) =>
+            if structName == "String" then whnfStrLit env lparams fuel' str else pure s'
+        | _ => pure s'
+      let (fn, args) := getAppFnArgs s'''
       match fn, env.structures.get? structName with
       | .const cName _, some (block, _, c) =>
           if cName == c.name && args.length == block.params.length + c.fields.length then
             match args[block.params.length + idx]? with
-            | some fi => whnfCore env lparams ctx fuel' fi
-            | none => return .proj structName idx s'
+            | some fi => whnfNoDelta env lparams ctx fuel' fi
+            | none => return .proj structName idx s'''
           else
-            return .proj structName idx s'
-      | _, _ => return .proj structName idx s'
+            return .proj structName idx s'''
+      | _, _ => return .proj structName idx s'''
   | .app _ _ =>
       let (fn, args) := getAppFnArgs e
-      let fn' ← whnfCore env lparams ctx fuel' fn
+      let fn' ← whnfNoDelta env lparams ctx fuel' fn
       let (fnHead, fnArgs) := getAppFnArgs fn'
       let args := fnArgs ++ args
       match fnHead with
       | .lam _ body =>
           match args with
           | a :: rest =>
-              whnfCore env lparams ctx fuel' (VExpr.apps (body.inst a) rest)
+              whnfNoDelta env lparams ctx fuel' (VExpr.apps (body.inst a) rest)
           | [] => return fnHead
       | .const name us =>
           -- 1. Quotient computation: `Quot.lift α r β f h (Quot.mk α r a)`
@@ -251,13 +390,13 @@ partial def whnfCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
             let f := args[3]!
             let q := args[5]!
             let rest := args.drop 6
-            let q' ← whnfCore env lparams ctx fuel' q
+            let q' ← whnfFull env lparams ctx fuel' q
             let (qFn, qArgs) := getAppFnArgs q'
             match qFn with
             | .const "Quot.mk" _ =>
                 if qArgs.length == 3 then
                   let a := qArgs[2]!
-                  whnfCore env lparams ctx fuel' (VExpr.apps (.app f a) rest)
+                  whnfNoDelta env lparams ctx fuel' (VExpr.apps (.app f a) rest)
                 else
                   return VExpr.apps fnHead args
             | _ => return VExpr.apps fnHead args
@@ -277,12 +416,16 @@ partial def whnfCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
                 let minors := (args.drop (p + numMotives)).take numMinors
                 let major := args[majorPos]!
                 let extraArgs := args.drop (majorPos + 1)
-                let major' ← whnfCore env lparams ctx fuel' major
-                -- Expand `Nat` literals when eliminating `Nat`
-                let major'' :=
+                let major' ← whnfFull env lparams ctx fuel' major
+                -- Expand `Nat` or `String` literals when eliminating `Nat` or `String`
+                let major'' ←
                   match major' with
-                  | .lit (.natVal n) => if t.name == "Nat" then expandNatLit n else major'
-                  | _ => major'
+                  | .lit (.natVal n) =>
+                      if t.name == "Nat" then pure (expandNatLit n) else pure major'
+                  | .lit (.strVal str) =>
+                      if t.name == "String" then whnfStrLit env lparams fuel' str
+                      else pure major'
+                  | _ => pure major'
                 let (mFn, mArgs) := getAppFnArgs major''
                 match mFn with
                 | .const cName _ =>
@@ -295,14 +438,13 @@ partial def whnfCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
                           let recCalls :=
                             buildRecCalls block us params motives minors cInfo.ctorSpec fieldArgs
                           let reduced := VExpr.apps minor (fieldArgs ++ recCalls)
-                          whnfCore env lparams ctx fuel' (VExpr.apps reduced extraArgs)
+                          whnfNoDelta env lparams ctx fuel' (VExpr.apps reduced extraArgs)
                         else
                           return VExpr.apps fnHead args
                     | none =>
-                        -- K-like reduction for 0-field single-ctor `Prop` inductives (e.g. `Eq.rec`)
-                        tryKReduce env lparams ctx fuel' block t us params minors args majorPos extraArgs fnHead
+                        tryStructOrKReduce env lparams ctx fuel' block t us params minors args majorPos major' extraArgs fnHead
                 | _ =>
-                    tryKReduce env lparams ctx fuel' block t us params minors args majorPos extraArgs fnHead
+                    tryStructOrKReduce env lparams ctx fuel' block t us params minors args majorPos major' extraArgs fnHead
               else
                 return VExpr.apps fnHead args
           | none =>
@@ -310,17 +452,58 @@ partial def whnfCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
       | _ => return VExpr.apps fnHead args
   | _ => return e
 
-/-- K-like reduction (derivable in our spec from `proof_irrel` + `iota`):
-    for a single-type, single-constructor, 0-field `Prop` inductive like `Eq`,
-    if the major premise's type matches the constructor's result indices, reduce to the minor! -/
-partial def tryKReduce (env : CheckerEnv) (lparams : List String) (ctx : Context)
+/-- Full weak head normal form (including global δ-reduction + memoization). -/
+partial def whnfFull (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e : VExpr) : CCheckM VExpr := do
+  if fuel == 0 then throw "whnfFull fuel exhausted"
+  let key := (ctx.id, e)
+  if let some cached := (← get).whnfCache.get? key then
+    return cached
+  let res ← whnfFullUncached env lparams ctx fuel e
+  modify fun st => { st with whnfCache := st.whnfCache.insert key res }
+  return res
+
+partial def whnfFullUncached (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e : VExpr) : CCheckM VExpr := do
+  if fuel == 0 then throw "whnfFull fuel exhausted"
+  let fuel' := fuel - 1
+  let w ← whnfNoDelta env lparams ctx fuel' e
+  let (head, args) := getAppFnArgs w
+  match head with
+  | .const name us =>
+      -- Check kernel Nat reduction on `Nat.add` etc. before unfolding its recursive body!
+      if isKernelNatOp name && args.length >= 2 then
+        if let some res ← tryReduceNat env lparams ctx fuel' name (args.take 2) then
+          let rest := args.drop 2
+          if rest.isEmpty then return res
+          else return ← whnfFullUncached env lparams ctx fuel' (VExpr.apps res rest)
+      match env.unfoldConst? name us with
+      | some val =>
+          whnfFullUncached env lparams ctx fuel' (VExpr.apps val args)
+      | none => return w
+  | _ => return w
+
+/-- Structure-η recursor reduction (`to_cnstr_when_structure`, derivable from `struct_eta` +
+    `iota`) and K-like reduction (derivable from `proof_irrel` + `iota`):
+    1. If `block` is a non-`Prop` structure `(t, c)`, η-expand `major'` to
+       `c params (major'.0) ... (major'.(k-1))` and reduce to `minor (major'.0) ... (major'.(k-1))`.
+    2. Otherwise, if `block` is a 1-type, 1-ctor, 0-field `Prop` inductive like `Eq`,
+       and the major premise's indices match the constructor's result indices, reduce to `minor`. -/
+partial def tryStructOrKReduce (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
     (fuel : Nat) (block : MutualInductiveSpec) (t : InductiveTypeSpec)
     (recUs : List VLevel) (params minors args : List VExpr)
-    (_majorPos : Nat) (extraArgs : List VExpr) (fn' : VExpr) : CheckM VExpr := do
+    (_majorPos : Nat) (major' : VExpr) (extraArgs : List VExpr) (fn' : VExpr) : CCheckM VExpr := do
+  let indUs := if block.elimToType then recUs.tail else recUs
+  match block.asStructure? with
+  | some (t0, c) =>
+      if checkLevelPos (t0.level.inst block.lparams indUs) && minors.length == 1 then
+        let fieldProjs := (List.range c.fields.length).map fun i => VExpr.proj t0.name i major'
+        let reduced := VExpr.apps minors[0]! fieldProjs
+        return ← whnfNoDelta env lparams ctx fuel (VExpr.apps reduced extraArgs)
+  | none => pure ()
   match block.types, t.ctors with
   | [t0], [c] =>
       if checkLevelZero t0.level && c.fields.isEmpty && minors.length == 1 then
-        let indUs := if block.elimToType then recUs.tail else recUs
         let idxs := (args.drop (block.params.length + 1 + 1)).take t0.indices.length
         let expectedIdxs := c.resultIndices.map fun idxE =>
           VExpr.substOuter 0 params (idxE.instLevels block.lparams indUs)
@@ -329,68 +512,96 @@ partial def tryKReduce (env : CheckerEnv) (lparams : List String) (ctx : Context
           if allEq then
             allEq ← isDefEqCore env lparams ctx fuel a b
         if allEq then
-          whnfCore env lparams ctx fuel (VExpr.apps minors[0]! extraArgs)
+          whnfNoDelta env lparams ctx fuel (VExpr.apps minors[0]! extraArgs)
         else
           return VExpr.apps fn' args
       else
         return VExpr.apps fn' args
   | _, _ => return VExpr.apps fn' args
 
-/-- Infer the type of `e` under `env; lparams; ctx` (implements `HasType`). -/
-partial def inferTypeCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (fuel : Nat) (e : VExpr) : CheckM VExpr := do
+/-- Infer the type of `e` under `env; lparams; ctx` (memoized, implements `HasType`).
+    When `inferOnly = true` (used only inside `isDefEq` for `isProof` / η on already-checked
+    terms, mirroring Lean 4's `type_checker::infer_type_core(e, infer_only)`), skips redundant
+    re-verification of application arguments and binder sorts. -/
+partial def inferTypeCore (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e : VExpr) (inferOnly : Bool := false) : CCheckM VExpr := do
   if fuel == 0 then throw "inferType fuel exhausted"
-  let fuel' := fuel - 1
+  let key := (ctx.id, e)
+  if inferOnly then
+    let st ← get
+    if let some cached := st.inferQuickCache.get? key then
+      return cached
+    if let some cached := st.inferCache.get? key then
+      return cached
+    let res ← inferTypeUncached env lparams ctx (fuel - 1) e true
+    modify fun st => { st with inferQuickCache := st.inferQuickCache.insert key res }
+    return res
+  else
+    if let some cached := (← get).inferCache.get? key then
+      return cached
+    let res ← inferTypeUncached env lparams ctx (fuel - 1) e false
+    modify fun st => { st with inferCache := st.inferCache.insert key res }
+    return res
+
+partial def inferTypeUncached (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel' : Nat) (e : VExpr) (inferOnly : Bool) : CCheckM VExpr := do
   match e with
   | .bvar i =>
-      match ctx.lookupType i with
+      match ctx.decls.lookupType i with
       | some ty => return ty
-      | none => throw s!"unbound bvar #{i} (ctx depth {ctx.length})"
+      | none => throw s!"unbound bvar #{i} (ctx depth {ctx.decls.length})"
   | .sort u =>
-      if !checkLevelWF lparams u then
+      if !inferOnly && !checkLevelWF lparams u then
         throw s!"ill-formed universe level {repr u}"
       return .sort (.succ u)
   | .const name us =>
       match env.consts.get? name with
       | none => throw s!"unknown constant '{name}'"
       | some info =>
-          if us.length != info.lparams.length then
-            throw s!"constant '{name}' expects {info.lparams.length} levels, got {us.length}"
-          for u in us do
-            if !checkLevelWF lparams u then
-              throw s!"ill-formed level {repr u} in constant '{name}'"
+          if !inferOnly then
+            if us.length != info.lparams.length then
+              throw s!"constant '{name}' expects {info.lparams.length} levels, got {us.length}"
+            for u in us do
+              if !checkLevelWF lparams u then
+                throw s!"ill-formed level {repr u} in constant '{name}'"
           return info.type.instLevels info.lparams us
   | .app f a =>
-      let fTy ← inferTypeCore env lparams ctx fuel' f
-      let fTyW ← whnfCore env lparams ctx fuel' fTy
+      let fTy ← inferTypeCore env lparams ctx fuel' f inferOnly
+      let fTyW ← whnfFull env lparams ctx fuel' fTy
       match fTyW with
       | .forallE dom body =>
-          let aTy ← inferTypeCore env lparams ctx fuel' a
-          if !(← isDefEqCore env lparams ctx fuel' aTy dom) then
-            throw s!"application type mismatch:\n  fn: {repr f}\n  expected arg ty: {repr dom}\n  actual arg ty:   {repr aTy}"
+          if !inferOnly then
+            let aTy ← inferTypeCore env lparams ctx fuel' a false
+            if !(← isDefEqCore env lparams ctx fuel' aTy dom) then
+              throw s!"application type mismatch:\n  fn: {repr f}\n  expected arg ty: {repr dom}\n  actual arg ty:   {repr aTy}"
           return body.inst a
       | _ => throw s!"expected function type for {repr f}, got {repr fTyW}"
   | .lam dom body =>
-      let _ ← ensureSort env lparams ctx fuel' dom
-      let bodyTy ← inferTypeCore env lparams (.cdecl dom :: ctx) fuel' body
+      if !inferOnly then
+        let _ ← ensureSort env lparams ctx fuel' dom
+      let ctx' ← pushCtx ctx (.cdecl dom)
+      let bodyTy ← inferTypeCore env lparams ctx' fuel' body inferOnly
       return .forallE dom bodyTy
   | .forallE dom body =>
-      let u ← ensureSort env lparams ctx fuel' dom
-      let v ← ensureSort env lparams (.cdecl dom :: ctx) fuel' body
+      let u ← ensureSort env lparams ctx fuel' dom inferOnly
+      let ctx' ← pushCtx ctx (.cdecl dom)
+      let v ← ensureSort env lparams ctx' fuel' body inferOnly
       return .sort (.imax u v)
   | .letE dom val body =>
-      let _ ← ensureSort env lparams ctx fuel' dom
-      let valTy ← inferTypeCore env lparams ctx fuel' val
-      if !(← isDefEqCore env lparams ctx fuel' valTy dom) then
-        throw s!"let value type mismatch"
-      let bodyTy ← inferTypeCore env lparams (.ldef dom val :: ctx) fuel' body
+      if !inferOnly then
+        let _ ← ensureSort env lparams ctx fuel' dom
+        let valTy ← inferTypeCore env lparams ctx fuel' val false
+        if !(← isDefEqCore env lparams ctx fuel' valTy dom) then
+          throw s!"let value type mismatch"
+      let ctx' ← pushCtx ctx (.ldef dom val)
+      let bodyTy ← inferTypeCore env lparams ctx' fuel' body inferOnly
       return bodyTy.inst val
   | .proj structName idx s =>
       match env.structures.get? structName with
       | none => throw s!"'{structName}' is not a structure-like inductive"
       | some (block, t, c) =>
-          let sTy ← inferTypeCore env lparams ctx fuel' s
-          let sTyW ← whnfCore env lparams ctx fuel' sTy
+          let sTy ← inferTypeCore env lparams ctx fuel' s inferOnly
+          let sTyW ← whnfFull env lparams ctx fuel' sTy
           let (sFn, sArgs) := getAppFnArgs sTyW
           match sFn with
           | .const fnName us =>
@@ -402,11 +613,12 @@ partial def inferTypeCore (env : CheckerEnv) (lparams : List String) (ctx : Cont
               | some (.nonRec fieldTy) =>
                   let projTy := computeProjType block structName us sArgs s idx fieldTy
                   -- Lean 4 Prop projection soundness check!
-                  let instLvl := t.level.inst block.lparams us
-                  if !checkLevelPos instLvl && !block.elimToType then
-                    let projSort ← ensureSort env lparams ctx fuel' projTy
-                    if !checkLevelZero projSort then
-                      throw s!"invalid projection '{structName}.{idx}': cannot project non-Prop from non-subsingleton Prop"
+                  if !inferOnly then
+                    let instLvl := t.level.inst block.lparams us
+                    if !checkLevelPos instLvl && !block.elimToType then
+                      let projSort ← ensureSort env lparams ctx fuel' projTy
+                      if !checkLevelZero projSort then
+                        throw s!"invalid projection '{structName}.{idx}': cannot project non-Prop from non-subsingleton Prop"
                   return projTy
               | _ => throw s!"projection index {idx} out of bounds for '{structName}'"
           | _ => throw s!"projection '{structName}.{idx}' applied to non-structure type {repr sTyW}"
@@ -414,74 +626,194 @@ partial def inferTypeCore (env : CheckerEnv) (lparams : List String) (ctx : Cont
       if !env.hasNat then
         throw "Nat literal used before Nat is declared"
       return .const "Nat" []
+  | .lit (.strVal _) =>
+      if !env.hasString then
+        throw "String literal used before String/Char/List are declared"
+      -- Verify `VExpr.expandStrLit` actually types to `String` (matching `HasType.strLit`),
+      -- checked once per declaration on `""` and `"a"` (covers nil, cons, Char.ofNat, String.ofList).
+      if !inferOnly && !(← get).strLitTypeChecked then
+        for sample in ["", "a"] do
+          let expTy ← inferTypeCore env lparams {} fuel' (VExpr.expandStrLit sample) false
+          if !(← isDefEqCore env lparams {} fuel' expTy (.const "String" [])) then
+            throw s!"String literal expansion does not have type String (got {repr expTy})"
+        modify fun st => { st with strLitTypeChecked := true }
+      return .const "String" []
 
 /-- Verify `ty` is a type (`Sort u`) and return `u`. -/
-partial def ensureSort (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (fuel : Nat) (ty : VExpr) : CheckM VLevel := do
-  let s ← inferTypeCore env lparams ctx fuel ty
-  let sW ← whnfCore env lparams ctx fuel s
+partial def ensureSort (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (ty : VExpr) (inferOnly : Bool := false) : CCheckM VLevel := do
+  let s ← inferTypeCore env lparams ctx fuel ty inferOnly
+  let sW ← whnfFull env lparams ctx fuel s
   match sW with
   | .sort u => return u
   | _ => throw s!"expected a Sort for type {repr ty}, got {repr sW}"
 
-/-- Check whether `e` is a proof (its type has sort `Prop`). -/
-partial def isProof (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (fuel : Nat) (e : VExpr) : CheckM (Option VExpr) := do
-  let ty ← inferTypeCore env lparams ctx fuel e
-  let sort ← whnfCore env lparams ctx fuel (← inferTypeCore env lparams ctx fuel ty)
+/-- Check whether `e` is a proof (its type has sort `Prop`), using fast `inferOnly` inference. -/
+partial def isProof (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e : VExpr) : CCheckM (Option VExpr) := do
+  if cannotBeProof e then return none
+  let ty ← inferTypeCore env lparams ctx fuel e true
+  let sort ← whnfFull env lparams ctx fuel (← inferTypeCore env lparams ctx fuel ty true)
   match sort with
   | .sort u => if checkLevelZero u then return some ty else return none
   | _ => return none
 
-/-- Definitional equality checker implementing typed `IsDefEq`:
-    syntactic equality, proof irrelevance, `whnf`, structural congruence,
-    function η, structure η, and `Nat` literal equality. -/
-partial def isDefEqCore (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (fuel : Nat) (e₁ e₂ : VExpr) : CheckM Bool := do
+/-- Compare argument lists pairwise under `isDefEqCore`. -/
+partial def isDefEqArgs (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (args₁ args₂ : List VExpr) : CCheckM Bool := do
+  if args₁.length != args₂.length then return false
+  for (a₁, a₂) in args₁.zip args₂ do
+    if !(← isDefEqCore env lparams ctx fuel a₁ a₂) then
+      return false
+  return true
+
+/-- Definitional equality checker with memoization, lazy height-ordered δ-reduction,
+    proof irrelevance, function η, structure η, and `Nat`/`String` literal rules. -/
+partial def isDefEqCore (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (e₁ e₂ : VExpr) : CCheckM Bool := do
   if e₁ == e₂ then return true
   if fuel == 0 then throw "isDefEq fuel exhausted"
-  let fuel' := fuel - 1
-  -- 1. Quick structural check before proof-irrelevance / WHNF (avoids O(2^n) inferType calls!)
+  let key := (ctx.id, e₁, e₂)
+  if let some cached := (← get).defEqCache.get? key then
+    return cached
+  let res ← isDefEqUncached env lparams ctx (fuel - 1) e₁ e₂
+  modify fun st => { st with defEqCache := st.defEqCache.insert key res }
+  return res
+
+partial def isDefEqUncached (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel' : Nat) (e₁ e₂ : VExpr) : CCheckM Bool := do
+  -- 1. Quick structural checks (zero WHNF / zero inferType)
   match e₁, e₂ with
   | .sort u₁, .sort u₂ => return checkLevelEq u₁ u₂
   | .const n₁ ls₁, .const n₂ ls₂ =>
       if n₁ == n₂ && checkLevelListEq ls₁ ls₂ then return true
-  | .app f₁ a₁, .app f₂ a₂ =>
-      if ← isDefEqCore env lparams ctx fuel' f₁ f₂ then
-        if ← isDefEqCore env lparams ctx fuel' a₁ a₂ then
-          return true
+  | .lit l₁, .lit l₂ => return l₁ == l₂
   | .lam d₁ b₁, .lam d₂ b₂ =>
       if ← isDefEqCore env lparams ctx fuel' d₁ d₂ then
-        if ← isDefEqCore env lparams (.cdecl d₁ :: ctx) fuel' b₁ b₂ then
+        let ctx' ← pushCtx ctx (.cdecl d₁)
+        if ← isDefEqCore env lparams ctx' fuel' b₁ b₂ then
           return true
   | .forallE d₁ b₁, .forallE d₂ b₂ =>
       if ← isDefEqCore env lparams ctx fuel' d₁ d₂ then
-        if ← isDefEqCore env lparams (.cdecl d₁ :: ctx) fuel' b₁ b₂ then
+        let ctx' ← pushCtx ctx (.cdecl d₁)
+        if ← isDefEqCore env lparams ctx' fuel' b₁ b₂ then
           return true
   | .proj s₁ i₁ x₁, .proj s₂ i₂ x₂ =>
       if s₁ == s₂ && i₁ == i₂ then
         if ← isDefEqCore env lparams ctx fuel' x₁ x₂ then
           return true
   | _, _ => pure ()
-  -- 2. Proof irrelevance check (only when terms aren't structurally equal!)
-  match (← isProof env lparams ctx fuel' e₁), (← isProof env lparams ctx fuel' e₂) with
-  | some p₁, some p₂ =>
-      if ← isDefEqCore env lparams ctx fuel' p₁ p₂ then
-        return true
+  -- 2. Lazy WHNF (no global delta!)
+  let w₁ ← whnfNoDelta env lparams ctx fuel' e₁
+  let w₂ ← whnfNoDelta env lparams ctx fuel' e₂
+  if w₁ == w₂ then return true
+  -- 3. Fast same-head structural match BEFORE proof irrelevance (avoids `isProof` on Types!)
+  let (h₁, as₁) := getAppFnArgs w₁
+  let (h₂, as₂) := getAppFnArgs w₂
+  match h₁, h₂ with
+  | .const n₁ ls₁, .const n₂ ls₂ =>
+      if n₁ == n₂ && !as₁.isEmpty && as₁.length == as₂.length && checkLevelListEq ls₁ ls₂ then
+        if ← isDefEqArgs env lparams ctx fuel' as₁ as₂ then
+          return true
   | _, _ => pure ()
-  -- Reduce both sides to WHNF
-  let w₁ ← whnfCore env lparams ctx fuel' e₁
-  let w₂ ← whnfCore env lparams ctx fuel' e₂
+  -- 4. Proof irrelevance (short-circuited: skip `w₂` if `w₁` is not a proof!)
+  if !cannotBeProof w₁ && !cannotBeProof w₂ then
+    if let some p₁ ← isProof env lparams ctx fuel' w₁ then
+      if let some p₂ ← isProof env lparams ctx fuel' w₂ then
+        if ← isDefEqCore env lparams ctx fuel' p₁ p₂ then
+          return true
+  -- 5. Lazy height-ordered delta reduction loop
+  isDefEqDelta env lparams ctx fuel' w₁ w₂
+
+/-- Unfold one delta step of `name us args`, trying kernel `Nat` literal arithmetic first. -/
+partial def stepDelta (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (name : String) (us : List VLevel) (args : List VExpr) : CCheckM (Option VExpr) := do
+  if isKernelNatOp name && args.length >= 2 then
+    if let some res ← tryReduceNat env lparams ctx fuel name (args.take 2) then
+      let rest := args.drop 2
+      if rest.isEmpty then return some res
+      else return some (← whnfNoDelta env lparams ctx fuel (VExpr.apps res rest))
+  match env.unfoldConst? name us with
+  | some val => return some (← whnfNoDelta env lparams ctx fuel (VExpr.apps val args))
+  | none => return none
+
+/-- Lazy delta loop: compares same-head applications BEFORE unfolding, and otherwise
+    unfolds only the higher-height global `defnDecl` one step at a time! -/
+partial def isDefEqDelta (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (t₁ t₂ : VExpr) : CCheckM Bool := do
+  if t₁ == t₂ then return true
+  if fuel == 0 then throw "isDefEqDelta fuel exhausted"
+  let fuel' := fuel - 1
+  let (f₁, args₁) := getAppFnArgs t₁
+  let (f₂, args₂) := getAppFnArgs t₂
+  match f₁, f₂ with
+  | .const n₁ ls₁, .const n₂ ls₂ =>
+      let trans₁ := env.isTransparent n₁
+      let trans₂ := env.isTransparent n₂
+      if n₁ == n₂ && checkLevelListEq ls₁ ls₂ && args₁.length == args₂.length then
+        -- Try comparing arguments first WITHOUT unfolding!
+        if ← isDefEqArgs env lparams ctx fuel' args₁ args₂ then
+          return true
+        if trans₁ then
+          -- Arguments didn't match; step both sides and retry
+          match (← stepDelta env lparams ctx fuel' n₁ ls₁ args₁),
+                (← stepDelta env lparams ctx fuel' n₂ ls₂ args₂) with
+          | some w₁, some w₂ =>
+              return ← isDefEqDelta env lparams ctx fuel' w₁ w₂
+          | _, _ => pure ()
+      else if trans₁ && trans₂ then
+        let h₁ := env.defnHeights.getD n₁ 0
+        let h₂ := env.defnHeights.getD n₂ 0
+        if h₁ > h₂ then
+          if let some w₁ ← stepDelta env lparams ctx fuel' n₁ ls₁ args₁ then
+            return ← isDefEqDelta env lparams ctx fuel' w₁ t₂
+        else if h₂ > h₁ then
+          if let some w₂ ← stepDelta env lparams ctx fuel' n₂ ls₂ args₂ then
+            return ← isDefEqDelta env lparams ctx fuel' t₁ w₂
+        else
+          match (← stepDelta env lparams ctx fuel' n₁ ls₁ args₁),
+                (← stepDelta env lparams ctx fuel' n₂ ls₂ args₂) with
+          | some w₁, some w₂ =>
+              return ← isDefEqDelta env lparams ctx fuel' w₁ w₂
+          | _, _ => pure ()
+      else if trans₁ then
+        if let some w₁ ← stepDelta env lparams ctx fuel' n₁ ls₁ args₁ then
+          return ← isDefEqDelta env lparams ctx fuel' w₁ t₂
+      else if trans₂ then
+        if let some w₂ ← stepDelta env lparams ctx fuel' n₂ ls₂ args₂ then
+          return ← isDefEqDelta env lparams ctx fuel' t₁ w₂
+  | .const n₁ ls₁, _ =>
+      if env.isTransparent n₁ then
+        if let some w₁ ← stepDelta env lparams ctx fuel' n₁ ls₁ args₁ then
+          return ← isDefEqDelta env lparams ctx fuel' w₁ t₂
+  | _, .const n₂ ls₂ =>
+      if env.isTransparent n₂ then
+        if let some w₂ ← stepDelta env lparams ctx fuel' n₂ ls₂ args₂ then
+          return ← isDefEqDelta env lparams ctx fuel' t₁ w₂
+  | _, _ => pure ()
+  -- Neither side has an unfoldable head left — handle literals, structural equality, and η!
+  isDefEqFinal env lparams ctx fuel' t₁ t₂
+
+/-- Final structural + literal + η comparison after lazy delta exhaustion. -/
+partial def isDefEqFinal (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel' : Nat) (w₁ w₂ : VExpr) : CCheckM Bool := do
   if w₁ == w₂ then return true
-  -- Expand Nat literals if comparing literal against Nat.zero / Nat.succ
-  let (w₁, w₂) :=
-    match w₁, w₂ with
-    | .lit (.natVal n), .const "Nat.zero" _ => (expandNatLit n, w₂)
-    | .lit (.natVal n), .app (.const "Nat.succ" _) _ => (expandNatLit n, w₂)
-    | .const "Nat.zero" _, .lit (.natVal n) => (w₁, expandNatLit n)
-    | .app (.const "Nat.succ" _) _, .lit (.natVal n) => (w₁, expandNatLit n)
-    | _, _ => (w₁, w₂)
-  if w₁ == w₂ then return true
+  -- Direct Nat literal vs Nat.zero / Nat.succ comparison (no ping-pong expansion!)
+  match w₁, w₂ with
+  | .lit (.natVal n), .const "Nat.zero" _ => return n == 0
+  | .const "Nat.zero" _, .lit (.natVal n) => return n == 0
+  | .lit (.natVal n), .app (.const "Nat.succ" _) a =>
+      if n == 0 then return false
+      else return ← isDefEqCore env lparams ctx fuel' (.lit (.natVal (n - 1))) a
+  | .app (.const "Nat.succ" _) a, .lit (.natVal n) =>
+      if n == 0 then return false
+      else return ← isDefEqCore env lparams ctx fuel' a (.lit (.natVal (n - 1)))
+  | .lit (.strVal s₁), .lit (.strVal s₂) => return s₁ == s₂
+  | .lit (.strVal s), _ =>
+      return ← isDefEqCore env lparams ctx fuel' (VExpr.expandStrLit s) w₂
+  | _, .lit (.strVal s) =>
+      return ← isDefEqCore env lparams ctx fuel' w₁ (VExpr.expandStrLit s)
+  | _, _ => pure ()
   match w₁, w₂ with
   | .sort u₁, .sort u₂ => return checkLevelEq u₁ u₂
   | .const n₁ ls₁, .const n₂ ls₂ =>
@@ -493,20 +825,18 @@ partial def isDefEqCore (env : CheckerEnv) (lparams : List String) (ctx : Contex
       let (f₂, args₂) := getAppFnArgs w₂
       if args₁.length == args₂.length then
         if ← isDefEqCore env lparams ctx fuel' f₁ f₂ then
-          let mut ok := true
-          for (a₁, a₂) in args₁.zip args₂ do
-            if ok then
-              ok ← isDefEqCore env lparams ctx fuel' a₁ a₂
-          if ok then return true
-      -- Try structure η if one side is a structure constructor!
+          if ← isDefEqArgs env lparams ctx fuel' args₁ args₂ then
+            return true
       tryStructEta env lparams ctx fuel' w₁ w₂
   | .lam d₁ b₁, .lam d₂ b₂ =>
       if ← isDefEqCore env lparams ctx fuel' d₁ d₂ then
-        isDefEqCore env lparams (.cdecl d₁ :: ctx) fuel' b₁ b₂
+        let ctx' ← pushCtx ctx (.cdecl d₁)
+        isDefEqCore env lparams ctx' fuel' b₁ b₂
       else return false
   | .forallE d₁ b₁, .forallE d₂ b₂ =>
       if ← isDefEqCore env lparams ctx fuel' d₁ d₂ then
-        isDefEqCore env lparams (.cdecl d₁ :: ctx) fuel' b₁ b₂
+        let ctx' ← pushCtx ctx (.cdecl d₁)
+        isDefEqCore env lparams ctx' fuel' b₁ b₂
       else return false
   | .proj s₁ i₁ x₁, .proj s₂ i₂ x₂ =>
       if s₁ == s₂ && i₁ == i₂ then
@@ -515,19 +845,21 @@ partial def isDefEqCore (env : CheckerEnv) (lparams : List String) (ctx : Contex
         tryStructEta env lparams ctx fuel' w₁ w₂
   -- Function η: `fun x => b` vs non-lambda `f`
   | .lam d b, f =>
-      let fTy ← whnfCore env lparams ctx fuel' (← inferTypeCore env lparams ctx fuel' f)
+      let fTy ← whnfFull env lparams ctx fuel' (← inferTypeCore env lparams ctx fuel' f true)
       match fTy with
       | .forallE d' _ =>
           if ← isDefEqCore env lparams ctx fuel' d d' then
-            isDefEqCore env lparams (.cdecl d :: ctx) fuel' b (.app f.lift (.bvar 0))
+            let ctx' ← pushCtx ctx (.cdecl d)
+            isDefEqCore env lparams ctx' fuel' b (.app f.lift (.bvar 0))
           else return false
       | _ => return false
   | f, .lam d b =>
-      let fTy ← whnfCore env lparams ctx fuel' (← inferTypeCore env lparams ctx fuel' f)
+      let fTy ← whnfFull env lparams ctx fuel' (← inferTypeCore env lparams ctx fuel' f true)
       match fTy with
       | .forallE d' _ =>
           if ← isDefEqCore env lparams ctx fuel' d d' then
-            isDefEqCore env lparams (.cdecl d :: ctx) fuel' (.app f.lift (.bvar 0)) b
+            let ctx' ← pushCtx ctx (.cdecl d)
+            isDefEqCore env lparams ctx' fuel' (.app f.lift (.bvar 0)) b
           else return false
       | _ => return false
   | _, _ =>
@@ -535,9 +867,9 @@ partial def isDefEqCore (env : CheckerEnv) (lparams : List String) (ctx : Contex
 
 /-- Structure η check: if one side is `c params f₀ ... fₙ` (for a non-`Prop` structure)
     and the other is `s`, check `fᵢ ≡ s.i` for all fields `i`. -/
-partial def tryStructEta (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (fuel : Nat) (w₁ w₂ : VExpr) : CheckM Bool := do
-  let checkOne (ctorTerm other : VExpr) : CheckM Bool := do
+partial def tryStructEta (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (fuel : Nat) (w₁ w₂ : VExpr) : CCheckM Bool := do
+  let checkOne (ctorTerm other : VExpr) : CCheckM Bool := do
     let (fn, args) := getAppFnArgs ctorTerm
     match fn with
     | .const cName us =>
@@ -547,7 +879,7 @@ partial def tryStructEta (env : CheckerEnv) (lparams : List String) (ctx : Conte
             | some (t, c) =>
                 if checkLevelPos (t.level.inst cInfo.block.lparams us) &&
                    args.length == cInfo.block.params.length + c.fields.length then
-                  let oTy ← whnfCore env lparams ctx fuel (← inferTypeCore env lparams ctx fuel other)
+                  let oTy ← whnfFull env lparams ctx fuel (← inferTypeCore env lparams ctx fuel other true)
                   let (oFn, oArgs) := getAppFnArgs oTy
                   match oFn with
                   | .const tName _ =>
@@ -571,17 +903,17 @@ end
 
 /-! ## 4. Checking Global Declarations (`ValidExtStep`) -/
 
-def checkTelescope (env : CheckerEnv) (lparams : List String) (ctx : Context)
-    (tys : List VExpr) : CheckM Context := do
+def checkTelescope (env : CheckerEnv) (lparams : List String) (ctx : CheckCtx)
+    (tys : List VExpr) : CCheckM CheckCtx := do
   let mut c := ctx
   for ty in tys do
     let _ ← ensureSort env lparams c defaultFuel ty
-    c := .cdecl ty :: c
+    c ← pushCtx c (.cdecl ty)
   return c
 
 /-- Validate a single `Decl` against `env` (mirroring `ValidExtStep` + `InductiveBlockWF`)
     and return the extended `CheckerEnv`. -/
-def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := do
+def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := runCCheck do
   match d with
   | .axiomDecl name _ _ =>
       throw s!"user axiom '{name}' is not allowed in ExtendsLean"
@@ -591,11 +923,12 @@ def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := do
   | .defnDecl name lparams ty val | .opaqueDecl name lparams ty val =>
       if env.containsName name then
         throw s!"duplicate declaration '{name}'"
-      if !lparams.eraseDups.length == lparams.length then
+      if lparams.eraseDups.length != lparams.length then
         throw s!"duplicate level params in '{name}'"
-      let _ ← ensureSort env lparams [] defaultFuel ty
-      let valTy ← inferTypeCore env lparams [] defaultFuel val
-      if !(← isDefEqCore env lparams [] defaultFuel valTy ty) then
+      let emptyCtx : CheckCtx := {}
+      let _ ← ensureSort env lparams emptyCtx defaultFuel ty
+      let valTy ← inferTypeCore env lparams emptyCtx defaultFuel val
+      if !(← isDefEqCore env lparams emptyCtx defaultFuel valTy ty) then
         throw s!"definition '{name}' body type mismatch:\n  expected: {repr ty}\n  inferred: {repr valTy}"
       return env.addDecl d
   | .inductDecl block =>
@@ -608,7 +941,7 @@ def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := do
         if env.containsName n then throw s!"duplicate name '{n}' in inductive block"
       if !block.strictlyPositive then
         throw s!"inductive block {block.types.map (·.name)} failed strict positivity check"
-      let ctxP ← checkTelescope env block.lparams [] block.params
+      let ctxP ← checkTelescope env block.lparams {} block.params
       let envTF := env.withTypeFormers block
       for t in block.types do
         if !checkLevelWF block.lparams t.level then
@@ -625,7 +958,7 @@ def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := do
                 let u ← ensureSort env block.lparams ctxF defaultFuel fty
                 if !checkLevelZero t.level && !checkLevelLe u t.level then
                   throw s!"constructor '{c.name}' field {j} universe {repr u} > {repr t.level}"
-                ctxF := .cdecl fty :: ctxF
+                ctxF ← pushCtx ctxF (.cdecl fty)
             | .recArg targetIdx argTys idxArgs =>
                 if targetIdx >= block.types.length then
                   throw s!"constructor '{c.name}' field {j} invalid targetIdx {targetIdx}"
@@ -634,7 +967,7 @@ def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := do
                 let u ← ensureSort envTF block.lparams ctxF defaultFuel fty
                 if !checkLevelZero t.level && !checkLevelLe u t.level then
                   throw s!"constructor '{c.name}' rec field {j} universe {repr u} > {repr t.level}"
-                ctxF := .cdecl fty :: ctxF
+                ctxF ← pushCtx ctxF (.cdecl fty)
             j := j + 1
           let retExpr :=
             VExpr.apps (t.constExpr block.lparams)
@@ -660,7 +993,7 @@ def checkAndAddDecl (env : CheckerEnv) (d : Decl) : CheckM CheckerEnv := do
                       let u ← ensureSort envTF block.lparams ctxF defaultFuel fty
                       if !checkLevelZero u then
                         throw s!"inductive '{t.name}' cannot large-eliminate: field {j} is neither Prop nor an index"
-                    ctxF := .cdecl fty :: ctxF
+                    ctxF ← pushCtx ctxF (.cdecl fty)
               | _ => throw s!"Prop inductive '{t.name}' with ≥2 constructors cannot large-eliminate"
           | _ => throw s!"mutual Prop inductive block cannot large-eliminate"
       return env.addDecl d

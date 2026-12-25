@@ -7,7 +7,7 @@ inductive VLevel where
   | max : VLevel → VLevel → VLevel
   | imax : VLevel → VLevel → VLevel
   | param : String → VLevel
-  deriving Repr, DecidableEq, BEq
+  deriving Repr, DecidableEq, BEq, Hashable
 
 namespace VLevel
 
