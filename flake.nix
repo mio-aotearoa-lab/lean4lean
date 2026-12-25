@@ -95,6 +95,11 @@
             #print axioms ConLean.Tests.accBlock_wf
             #print axioms ConLean.Tests.eq_K_reduction
             #print axioms ConLean.Tests.unsoundNegative_rejected
+            #print axioms ConLean.GodelWall.conLean_bound1_pure_consistent
+            #print axioms ConLean.FiniteUniv.conLeanBoundedDefs_1
+            #print axioms ConLean.FiniteUniv.conLeanBoundedDefs_2
+            #print axioms ConLean.FiniteUniv.conLeanBoundedDefs_3
+            #print axioms ConLean.FiniteUniv.conLeanBoundedDefs_4
             EOF
             if grep -q "sorryAx" check.log; then
               echo "ERROR: sorryAx detected in ConLean proofs!"
